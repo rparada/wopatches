@@ -18,6 +18,7 @@ public class NSBundleInfo {
 
 	public static final String CF_BUNDLE_NAME_KEY = "CFBundleName";
 	public static final String CF_BUNDLE_IDENTIFIER_KEY = "CFBundleIdentifier";
+	public static final String CF_BUNDLE_VERSION_KEY = "CFBundleVersion";
 	public static final String CF_BUNDLE_SHORT_VERSION_STRING_KEY = "CFBundleShortVersionString";
 	public static final String CF_BUNDLE_INFO_DICTIONARY_VERSION_KEY = "CFBundleInfoDictionaryVersion";
 	public static final String NS_JAVA_PATH_CLIENT_KEY = "NSJavaPathClient";
@@ -80,6 +81,10 @@ public class NSBundleInfo {
 			}
 		}
 		return null;
+	}
+	
+	public String cfBundleVersion() {
+		return (String) dictionary.objectForKey(CF_BUNDLE_VERSION_KEY);
 	}
 
 	public String cfBundleShortVersionString() {
