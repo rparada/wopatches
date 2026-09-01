@@ -7,6 +7,8 @@ import java.net.URL;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 import com.webobjects.foundation.NSArray;
 import com.webobjects.foundation.NSBundle;
@@ -26,6 +28,8 @@ public class WODeployedBundle {
 
 	private static final ConcurrentHashMap<NSBundle, WODeployedBundle> DEPLOYED_BUNDLES = new ConcurrentHashMap<>(
 			NSBundle.frameworkBundles().count());
+	
+	private final ConcurrentHashMap<String, ConcurrentHashMap<String, Optional<String>>> relativePathsByLanguage = new ConcurrentHashMap<>();
 
 	public static WODeployedBundle bundleWithNSBundle(final NSBundle bundle) {
 		/*
@@ -228,26 +232,50 @@ public class WODeployedBundle {
 	}
 
 	public String relativePathForResource(final String aResourceName, final NSArray<String> aLanguagesList) {
-		final NSArray<String> resourcePaths = nsBundle.resourcePathsForResourcesNamed(aResourceName);
-		if (aLanguagesList != null) {
-			for (final String lang : aLanguagesList) {
-				final Optional<String> path = resourcePaths.stream()
-						.filter(p -> p.startsWith(lang + _NSPathUtils.LPROJSUFFIX)).findFirst();
-				if (path.isPresent()) {
-					return path.get();
-				}
-			}
-		}
-		return resourcePaths.stream().filter(p -> p.startsWith(_NSPathUtils.NONLOCALIZED_LPROJ)).findFirst()
-				.orElse(null);
+		Stream<String> langs = aLanguagesList == null ? Stream.empty() : aLanguagesList.stream().map(lang -> lang + _NSPathUtils.LPROJSUFFIX);
+		Stream<String> langDirs = Stream.concat(langs, Stream.of(_NSPathUtils.NONLOCALIZED_LPROJ));
+		return relativePathForResource(aResourceName, langDirs);
 	}
 
 	public String relativePathForResource(final String aResourceName, final String aLanguageString) {
-		final NSArray<String> resourcePaths = nsBundle.resourcePathsForResourcesNamed(aResourceName);
-		return Optional.ofNullable(aLanguageString).flatMap(
-				lang -> resourcePaths.stream().filter(p -> p.startsWith(lang + _NSPathUtils.LPROJSUFFIX)).findFirst())
-				.orElseGet(() -> resourcePaths.stream().filter(p -> p.startsWith(_NSPathUtils.NONLOCALIZED_LPROJ))
-						.findFirst().orElse(null));
+		Stream<String> lang = aLanguageString == null ? Stream.empty() : Stream.of(aLanguageString);
+		Stream<String> langDirs = Stream.concat(lang, Stream.of(_NSPathUtils.NONLOCALIZED_LPROJ));
+		return relativePathForResource(aResourceName, langDirs);
+	}
+	
+	private String relativePathForResource(String aResourceName, Stream<String> languageDirs) {
+		ResourcePathCache pathCache = new ResourcePathCache(nsBundle, aResourceName);
+		Function<String, Optional<String>> lazy = langDir -> relativePathForResource(pathCache, langDir);
+		return languageDirs.map(lazy).filter(Optional::isPresent).map(Optional::get).findFirst().orElse(null);
+	}
+	
+	private Optional<String> relativePathForResource(final ResourcePathCache cache, final String aLanguageDir) {
+		ConcurrentHashMap<String, Optional<String>> relativePaths = relativePathsByLanguage.computeIfAbsent(aLanguageDir, key -> new ConcurrentHashMap<>());
+		return relativePaths.computeIfAbsent(cache.resourceName(), key -> cache.resourcePaths().stream().filter(p -> p.startsWith(aLanguageDir)).findFirst());
+	}
+
+	private static class ResourcePathCache {
+		private final String aResourceName;
+		
+		private final NSBundle bundle;
+				
+		private NSArray<String> resourcePaths;
+		
+		ResourcePathCache(NSBundle bundle, String aResourceName) {
+			this.aResourceName = aResourceName;
+			this.bundle = bundle;
+		}
+				
+		String resourceName() {
+			return aResourceName;
+		}
+		
+		NSArray<String> resourcePaths() {
+			if(resourcePaths == null) {
+				resourcePaths = bundle.resourcePathsForResourcesNamed(aResourceName);
+			}
+			return resourcePaths;
+		}
 	}
 
 	@Override
