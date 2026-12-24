@@ -735,28 +735,31 @@ public class NSBundle {
 
 	// Support for classpath applications
 	//
-	// IDE and Maven launches expose compile output on the classpath (e.g. target/classes
-	// or entries listed by a manifest classpath JAR), not a packaged .woa tree. Preload
-	// runs during NSBundle's static initialization, before the classpath getResources
-	// scan and loadBundleProperties(), so mainBundle, NSProperties._mainBundleName(),
-	// and application Properties exist when ERXApplication.Loader handles
-	// NSBundleDidLoadNotification from framework JARs (collectMainProps).
+	// IDE and Maven launches expose compile output on the classpath (e.g.
+	// target/classes or entries listed by a manifest classpath JAR), not a
+	// packaged .woa tree. Preload runs during NSBundle's static initialization,
+	// before the classpath getResources scan and loadBundleProperties(),
+	// so mainBundle, NSProperties._mainBundleName(), and application Properties
+	// exist when ERXApplication.Loader handles NSBundleDidLoadNotification from
+	// framework JARs (collectMainProps).
 	//
 	// preloadDevelopmentMainBundleIfNeeded() uses the first classpath entry
-	// (MavenFluffyBunny or MavenStandardLayout adaptors); if that does not register an
-	// app bundle, it may retry the Maven project root.
+	// (MavenFluffyBunny or MavenStandardLayout adaptors); if that does not
+	// register an app bundle, it may retry the Maven project root.
 	//
 	// preloadDevelopmentFrameworkBundlesFromClasspath() registers fluffy-bunny
-	// woframework projects whose IDE output is only target/classes, so ERXModelGroup
-	// can see Resources/*.eomodeld.
+	// woframework projects whose IDE output is only target/classes,
+	// so ERXModelGroupcan see Resources/*.eomodeld.
 	//
-	// Both preloads call loadBundleWithPath(..., false) to skip the principal class:
-	// the app starts via Application.main, and loading NSPrincipalClass during static
-	// init can re-enter NSBundle before JAR bundles finish registering.
+	// Both preloads call loadBundleWithPath(..., false) to skip the principal
+	// class: the app starts via Application.main, and loading NSPrincipalClass
+	// during static init can re-enter NSBundle before JAR bundles finish
+	// registering.
 	//
-	// On module-path (-m) launches, preloads usually do nothing useful when the
-	// classpath does not point at a WO layout; rely on getResources in the static
-	// initializer (Resources/Info.plist and META-INF/webobjects/Resources/Info.plist).
+	// On module-path (-m) launches, preloads usually do nothing useful when
+	// the classpath does not point at a WO layout; rely on getResources in
+	// the static initializer (Resources/Info.plist and
+	// META-INF/webobjects/Resources/Info.plist).
 
 	private static void preloadDevelopmentMainBundleIfNeeded() {
 		if (mainBundle != null) {
