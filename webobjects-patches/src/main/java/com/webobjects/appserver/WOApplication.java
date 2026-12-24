@@ -391,6 +391,7 @@ public class WOApplication
 				_classPathURLs = ((URLClassLoader) applicationClass.getClassLoader()).getURLs();
 			}
 			final WOApplication application = applicationClass.newInstance();
+			_WOAppPackageName = _NSStringUtilities.stringByDeletingLastComponent(applicationClass.getName(), '.');
 			application.run();
 		} catch (final Throwable throwable) {
 			try {

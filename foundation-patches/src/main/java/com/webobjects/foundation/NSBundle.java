@@ -3,16 +3,18 @@ package com.webobjects.foundation;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.management.ManagementFactory;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
-import java.nio.file.FileSystem;
-import java.nio.file.FileSystemNotFoundException;
-import java.nio.file.FileSystems;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
@@ -20,6 +22,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.ServiceLoader;
+import java.util.jar.Attributes;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
@@ -55,6 +60,10 @@ public class NSBundle {
 	static {
 		// read NSBundles from classloader
 		try {
+			// Preload bundles before scanning JAR Info.plists (see "Support for classpath applications").
+			preloadDevelopmentMainBundleIfNeeded();
+			preloadDevelopmentFrameworkBundlesFromClasspath();
+
 			final Enumeration<URL> e1 = NSBundle.class.getClassLoader().getResources(LEGACY_SEARCH_PATH);
 			final Enumeration<URL> e2 = NSBundle.class.getClassLoader().getResources(JIGSAW_SEARCH_PATH);
 			final Stream<URL> stream = Stream.concat(Collections.list(e1).stream(), Collections.list(e2).stream());
@@ -212,6 +221,15 @@ public class NSBundle {
 	}
 
 	private static NSBundle loadBundleWithPath(final String bundlePath) {
+		return loadBundleWithPath(bundlePath, true);
+	}
+
+	/**
+	 * @param loadPrincipalClass when {@code false}, skips {@link #principalClass()} during bundle
+	 *        registration; see "Support for classpath applications" before
+	 *        {@link #preloadDevelopmentMainBundleIfNeeded()}.
+	 */
+	private static NSBundle loadBundleWithPath(final String bundlePath, final boolean loadPrincipalClass) {
 		// NSLog.out.appendln("bundlePath: " + bundlePath);
 		final FileSystem bundleFs = fileSystemForBundlePath(bundlePath);
 		// NSLog.out.appendln("bundleFs: " + bundleFs);
@@ -230,6 +248,7 @@ public class NSBundle {
 					} else {
 						// There can be only one
 						mainBundle = bundle;
+						NSProperties._setMainBundleName(bundle.name());
 					}
 					BUNDLES_BY_PATH.put(bundle.bundlePath(), bundle);
 					// set post notification flag
@@ -249,8 +268,9 @@ public class NSBundle {
 			if(flag.get()) {
 				// Initialize bundleClassNames to register BUNDLES_BY_CLASS
 				bundle.bundleClassNames();
-				// load principal class
-				bundle.principalClass();
+				if (loadPrincipalClass) {
+					bundle.principalClass();
+				}
 				bundle.postNotification();
 			}
 		}
@@ -525,7 +545,13 @@ public class NSBundle {
 	}
 
 	public URL pathURLForResourcePath(final String aResourcePath) {
+		if (aResourcePath == null) {
+			return null;
+		}
 		final String path = _NSPathUtils.originalResourcePath(aResourcePath);
+		if (path == null || path.isEmpty()) {
+			return null;
+		}
 		// For each resource path in the bundle
 		String url = adaptor.resourcePathsForFileSystem(bundleFileSystem, fsBundlePath).stream()
 				// Resolve the original path
@@ -701,4 +727,286 @@ public class NSBundle {
 				+ bundleClassPackageNames() + "' " + bundleClassNames().count() + " classes >";
 	}
 
+
+	// Support for classpath applications
+	//
+	// IDE and Maven launches expose compile output on the classpath (e.g. target/classes or entries
+	// listed by a manifest classpath JAR), not a packaged .woa tree. Preload runs during
+	// NSBundle's static initialization, before the classpath getResources scan and
+	// loadBundleProperties(), so mainBundle, NSProperties._mainBundleName(), and application
+	// Properties exist when ERXApplication.Loader handles NSBundleDidLoadNotification from
+	// framework JARs (collectMainProps).
+	//
+	// preloadDevelopmentMainBundleIfNeeded() uses the first classpath entry (MavenFluffyBunny or
+	// MavenStandardLayout adaptors); if that does not register an app bundle, it may retry the
+	// Maven project root.
+	//
+	// preloadDevelopmentFrameworkBundlesFromClasspath() registers fluffy-bunny woframework
+	// projects whose IDE output is only target/classes, so ERXModelGroup can see
+	// Resources/*.eomodeld.
+	//
+	// Both preloads call loadBundleWithPath(..., false) to skip the principal class: the app
+	// starts via Application.main, and loading NSPrincipalClass during static init can re-enter
+	// NSBundle before JAR bundles finish registering.
+	//
+	// On module-path (-m) launches, preloads usually do nothing useful when the classpath does not
+	// point at a WO layout; rely on getResources in the static initializer (Resources/Info.plist
+	// and META-INF/webobjects/Resources/Info.plist).
+
+	private static void preloadDevelopmentMainBundleIfNeeded() {
+		if (mainBundle != null) {
+			return;
+		}
+
+		// The first classpath entry is target/classes when run from IDE
+		// or .woa Contents/Resources/Java/ when run from command line.
+		final String firstEntry = firstDevelopmentClasspathEntry();
+
+		if (firstEntry != null) {
+			loadBundleWithPath(firstEntry, false);
+			if (mainBundle != null) {
+				NSLog.out.appendln("Preloaded main bundle from first classpath entry: " + firstEntry);
+				return;
+			}
+			woApplicationProjectRootForClassesOutput(firstEntry).ifPresent(projectRoot -> {
+				loadBundleWithPath(projectRoot.toString(), false);
+				if (mainBundle != null) {
+					NSLog.out.appendln("Preloaded main bundle from Maven project root: " + projectRoot);
+				}
+			});
+		}
+	}
+
+	private static String firstDevelopmentClasspathEntry() {
+		String classpath = ManagementFactory.getRuntimeMXBean().getClassPath();
+
+		if (classpath == null || classpath.isEmpty()) {
+			classpath = System.getProperty("java.class.path", "");
+		}
+
+		if (classpath.isEmpty()) {
+			return null;
+		}
+
+		int separatorIndex = classpath.indexOf(File.pathSeparatorChar);
+
+		return separatorIndex >= 0
+				? classpath.substring(0, separatorIndex)
+				: classpath;
+	}
+
+	private static List<String> developmentClasspathEntries() {
+		final List<String> entries = new ArrayList<>();
+		final String runtimeClasspath = ManagementFactory.getRuntimeMXBean().getClassPath();
+		if (runtimeClasspath != null && !runtimeClasspath.isEmpty()) {
+			entries.addAll(Arrays.asList(runtimeClasspath.split(File.pathSeparator)));
+		} else {
+			final String systemClasspath = System.getProperty("java.class.path", "");
+			if (!systemClasspath.isEmpty()) {
+				entries.addAll(Arrays.asList(systemClasspath.split(File.pathSeparator)));
+			}
+		}
+		final List<String> expanded = new ArrayList<>();
+		for (final String entry : entries) {
+			if (entry == null || entry.isEmpty()) {
+				continue;
+			}
+			expanded.add(entry);
+			addManifestClassPathEntries(entry, expanded);
+		}
+		return expanded;
+	}
+
+	/**
+	 * If {@code entry} is a JAR whose manifest declares {@code Class-Path}, append those entries
+	 * (resolved relative to the JAR's directory) to {@code out}. IDEs such as IntelliJ often launch
+	 * with a single "classpath JAR" that lists the real module outputs and dependency JARs this way;
+	 * the same mechanism is valid for any launcher that uses a manifest classpath stub.
+	 */
+	private static void addManifestClassPathEntries(final String entry, final List<String> out) {
+		if (!entry.endsWith(".jar")) {
+			return;
+		}
+		final Path jarPath = Paths.get(entry);
+		if (!Files.isRegularFile(jarPath)) {
+			return;
+		}
+		try (JarFile jar = new JarFile(jarPath.toFile())) {
+			final Manifest manifest = jar.getManifest();
+			if (manifest == null) {
+				return;
+			}
+			final String classPath = manifest.getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
+			if (classPath == null || classPath.isEmpty()) {
+				return;
+			}
+			final Path jarDir = jarPath.getParent();
+			if (jarDir == null) {
+				return;
+			}
+			for (final String piece : classPath.split("\\s+")) {
+				if (piece.isEmpty()) {
+					continue;
+				}
+				out.add(jarDir.resolve(piece).normalize().toString());
+			}
+		} catch (final IOException ignored) {
+			// not a readable JAR or no usable manifest Class-Path
+		}
+	}
+
+	private static Optional<Path> woApplicationProjectRootForClassesOutput(final String entry) {
+		if (!isClassesOutputEntry(entry)) {
+			return Optional.empty();
+		}
+		final Path classesDir = Paths.get(entry);
+		Path projectRoot = null;
+		if (entry.endsWith("target/classes") || entry.endsWith("target/test-classes")) {
+			final Path targetDir = classesDir.getParent();
+			if (targetDir != null) {
+				projectRoot = targetDir.getParent();
+			}
+		} else if (entry.contains("/out/production/") || entry.contains("/out/test/")) {
+			final Path flavorDir = classesDir.getParent();
+			if (flavorDir != null) {
+				final Path outDir = flavorDir.getParent();
+				if (outDir != null) {
+					projectRoot = outDir.getParent();
+				}
+			}
+		}
+		if (projectRoot == null || !Files.isDirectory(projectRoot) || !isWoApplicationProjectRoot(projectRoot)) {
+			return Optional.empty();
+		}
+		return Optional.of(projectRoot);
+	}
+
+	private static boolean isClassesOutputEntry(final String entry) {
+		return entry.endsWith("target/classes") || entry.endsWith("target/test-classes")
+				|| entry.contains("/out/production/") || entry.contains("/out/test/");
+	}
+
+
+	/**
+	 * Register fluffy-bunny {@code woframework} Maven projects that are only on the IDE
+	 * classpath as {@code target/classes} (not as {@code .framework} or jar bundles), so
+	 * {@code ERXModelGroup.loadModelsFromLoadedBundles()} can see their {@code Resources/*.eomodeld}.
+	 */
+	private static void preloadDevelopmentFrameworkBundlesFromClasspath() {
+		final Set<String> seenRoots = new LinkedHashSet<>();
+		for (final String entry : developmentClasspathEntries()) {
+			final Optional<Path> projectRoot = woFrameworkProjectRootForClassesOutput(entry);
+			if (!projectRoot.isPresent()) {
+				continue;
+			}
+			final String rootPath = projectRoot.get().toString();
+			if (!seenRoots.add(rootPath)) {
+				continue;
+			}
+			if (BUNDLES_BY_PATH.containsKey(rootPath)) {
+				continue;
+			}
+			loadBundleWithPath(rootPath, false);
+			if (BUNDLES_BY_PATH.containsKey(rootPath)) {
+				NSLog.out.appendln("Preloaded framework bundle from IDE project: " + rootPath);
+			}
+		}
+	}
+
+	private static Optional<Path> woFrameworkProjectRootForClassesOutput(final String entry) {
+		if (!isClassesOutputEntry(entry)) {
+			return Optional.empty();
+		}
+		final Path classesDir = Paths.get(entry);
+		Path projectRoot = null;
+		if (entry.endsWith("target/classes") || entry.endsWith("target/test-classes")) {
+			final Path targetDir = classesDir.getParent();
+			if (targetDir != null) {
+				projectRoot = targetDir.getParent();
+			}
+		} else if (entry.contains("/out/production/") || entry.contains("/out/test/")) {
+			final Path flavorDir = classesDir.getParent();
+			if (flavorDir != null) {
+				final Path outDir = flavorDir.getParent();
+				if (outDir != null) {
+					projectRoot = outDir.getParent();
+				}
+			}
+		}
+		if (projectRoot == null || !Files.isDirectory(projectRoot) || !isWoFrameworkProjectRoot(projectRoot)) {
+			return Optional.empty();
+		}
+		return Optional.of(projectRoot);
+	}
+
+	private static boolean isWoFrameworkProjectRoot(final Path projectRoot) {
+		final Properties buildProperties = readBuildPropertiesFile(projectRoot);
+		if (buildProperties != null) {
+			if ("framework".equals(buildProperties.getProperty("project.type"))
+					|| buildProperties.getProperty("framework.name") != null) {
+				return true;
+			}
+		}
+		final Path pom = projectRoot.resolve("pom.xml");
+		if (Files.isRegularFile(pom)) {
+			try {
+				final String pomText = new String(Files.readAllBytes(pom), StandardCharsets.UTF_8);
+				final int start = pomText.indexOf("<packaging>");
+				if (start >= 0) {
+					final int end = pomText.indexOf("</packaging>", start);
+					if (end > start && "woframework".equals(
+							pomText.substring(start + "<packaging>".length(), end).trim())) {
+						return true;
+					}
+				}
+			} catch (final IOException ignored) {
+				// fall through
+			}
+		}
+		return false;
+	}
+
+	private static boolean isWoApplicationProjectRoot(final Path projectRoot) {
+		final Properties buildProperties = readBuildPropertiesFile(projectRoot);
+		if (buildProperties != null) {
+			if ("application".equals(buildProperties.getProperty("project.type"))
+					|| buildProperties.getProperty("application.name") != null) {
+				return true;
+			}
+		}
+		final Path pom = projectRoot.resolve("pom.xml");
+		if (Files.isRegularFile(pom)) {
+			try {
+				final String pomText = new String(Files.readAllBytes(pom), StandardCharsets.UTF_8);
+				final int start = pomText.indexOf("<packaging>");
+				if (start >= 0) {
+					final int end = pomText.indexOf("</packaging>", start);
+					if (end > start && "woapplication".equals(
+							pomText.substring(start + "<packaging>".length(), end).trim())) {
+						return true;
+					}
+				}
+			} catch (final IOException ignored) {
+				// fall through
+			}
+		}
+		return false;
+	}
+
+	private static Properties readBuildPropertiesFile(final Path projectRoot) {
+		Path propsFile = projectRoot.resolve("woantbuild.properties");
+		if (!Files.isRegularFile(propsFile)) {
+			propsFile = projectRoot.resolve("build.properties");
+		}
+		if (!Files.isRegularFile(propsFile)) {
+			return null;
+		}
+		final Properties props = new Properties();
+		try (InputStream in = Files.newInputStream(propsFile)) {
+			props.load(in);
+			return props;
+		} catch (final IOException e) {
+			return null;
+		}
+	}
 }
