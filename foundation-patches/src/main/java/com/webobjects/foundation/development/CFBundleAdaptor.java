@@ -8,8 +8,11 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import java.util.stream.Stream;
 
 import com.webobjects.foundation.NSDictionary;
@@ -40,21 +43,49 @@ public class CFBundleAdaptor implements NSBundleAdaptorProvider {
 
 	@Override
 	public Stream<String> classNamesForFileSystem(final FileSystem fs, final Path fsBundlePath) {
+		final Path javaRoot = fsBundlePath.resolve("Contents/Resources/Java/");
+		if (!Files.isDirectory(javaRoot)) {
+			return Stream.empty();
+		}
 		try {
-			final Path walkPath = fsBundlePath.resolve("Contents/Resources/Java/");
-			return Files.walk(walkPath)
+			final Stream<String> looseClasses = Files.walk(javaRoot)
 					// only files
 					.filter(Files::isRegularFile)
 					// that are .classes
 					.filter(path -> path.getFileName().toString().endsWith(".class")).map(Path::toString)
 					// trim off .class extension, relativePath, and leading /
-					.map(name -> name.substring(walkPath.toString().length() + 1, name.length() - ".class".length()))
+					.map(name -> name.substring(javaRoot.toString().length() + 1, name.length() - ".class".length()))
 					// replace path separators with .
 					.map(name -> name.replace('/', '.'))
 					// return the interned string
 					.map(String::intern);
+
+			// .woa layouts put application classes in a jar file, e.g. app.jar,
+			// at the Java root, not as loose .class files.
+			final Stream<String> fromAppJars = Files.list(javaRoot)
+					.filter(Files::isRegularFile)
+					.filter(path -> path.getFileName().toString().endsWith(".jar"))
+					.flatMap(CFBundleAdaptor::classNamesFromJar);
+
+			return Stream.concat(looseClasses, fromAppJars);
 		} catch (final IOException e) {
 			throw NSForwardException._runtimeExceptionForThrowable(e);
+		}
+	}
+
+	private static Stream<String> classNamesFromJar(final Path jarPath) {
+		try (JarFile jar = new JarFile(jarPath.toFile())) {
+			return jar.stream()
+					.filter(entry -> !entry.isDirectory())
+					.map(JarEntry::getName)
+					.filter(name -> name.endsWith(".class"))
+					.map(name -> name.substring(0, name.length() - ".class".length()))
+					.map(name -> name.replace('/', '.'))
+					.map(String::intern)
+					.collect(Collectors.toList())
+					.stream();
+		} catch (final IOException e) {
+			return Stream.empty();
 		}
 	}
 
